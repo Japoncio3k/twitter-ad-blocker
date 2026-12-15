@@ -61,6 +61,21 @@
         <span>Other ads<small>Banners and sponsored trends</small></span>
         <input type="checkbox" role="switch" id="extras" aria-label="Hide other ads" disabled>
       </label>
+      <details>
+        <summary>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 5h18l-7 8v6l-4 2v-8z"/>
+          </svg>
+          <span>Learned filters <span id="count" aria-live="polite">0</span></span>
+          <svg class="icon arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <label class="learn">
+          <span>Learn automatically<small>Save clear ad markers as you browse</small></span>
+          <input type="checkbox" role="switch" id="learn" aria-label="Learn automatically" disabled>
+        </label>
+        <ul id="filters" aria-label="Saved filters"></ul>
+      </details>
+      <p class="tip">Right-click a missed ad and choose <strong>Block ads like this</strong>.</p>
     </main>
     <footer>
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">

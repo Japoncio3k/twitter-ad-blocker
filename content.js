@@ -8,6 +8,12 @@
   const placement = '[data-testid="placementTracking"]';
   const mark = "data-clearfeed-ad";
   const candidate = [item, cell, placement, 'main li', '[role="main"] li', "[" + mark + "]"].join(", ");
+  let settings = ClearfeedRules.defaults;
+  let saved = new Set();
+  let ignored = new Set();
+  let hasSingles = false;
+  const pending = new Set();
+  const markers = ["data-testid", "data-slot", ...ClearfeedRules.flags].map(attr => "[" + attr + "]").join(",");
 
   // Ad links and badges are part of the interface. Never classify a post by
   // words in its body, the author's name, a quoted post or a video player.
@@ -96,16 +102,26 @@
     return false;
   }
 
-  function hasAdLabel(card) {
+  function hasAdLabel(card, cues) {
     const hasBody = card.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"]');
     function matches(node, value, accessible = false) {
       if (!value) return false;
       const label = cleanLabel(value);
-      if (!badge.test(label) && !byAdvertiser.test(label)) return false;
+      const known = badge.test(label) || byAdvertiser.test(label);
+      const cue = known ? null : ClearfeedRules.label(label);
+      if (!known && !cue) return false;
       if (node.closest(outsideHeader)) return false;
-      if (node.closest(author)) return inPostHeader(node, card);
-      return accessible || hasBody || card.matches(extra) || card.matches('[data-testid="tweet"]') ||
-        inPostHeader(node, card);
+      const header = inPostHeader(node, card);
+      if (node.closest(author) && !header) return false;
+      if (known && (accessible || hasBody || header || card.matches(extra) || card.matches('[data-testid="tweet"]'))) return true;
+      // Explicit disclosure areas can move out of the post header. Allow
+      // users to teach a familiar badge in an unfamiliar position, too.
+      const disclosure = node.closest('footer, [data-testid*="disclosure" i], [data-slot*="badge" i]');
+      if ((header || disclosure || accessible) && !node.closest('time, [role="button"], button')) {
+        const signal = cue || ClearfeedRules.label(label);
+        if (signal) cues.push(signal);
+      }
+      return false;
     }
 
     if (badge.test(cleanLabel(card.getAttribute("aria-label") || ""))) return true;
@@ -127,7 +143,7 @@
     return false;
   }
 
-  function isAd(box, card) {
+  function hasAdMarkup(box, card) {
     if (box.matches(adSignals) || card.matches(adSignals)) return true;
     for (const signal of box.querySelectorAll(adSignals)) {
       if (!signal.closest(content)) return true;
@@ -141,7 +157,84 @@
          wrapper.matches('[data-testid="cellInnerDiv"] > div > div > [data-testid="placementTracking"]'))) {
       return true;
     }
-    return hasAdLabel(card) || (card.matches(post) && hasAdSource(box));
+    return false;
+  }
+
+  // Only keep a small local fingerprint for a post with no reusable marker.
+  // Prefer the post's own ID. Exclude quoted posts, timestamps and counters.
+  function fingerprint(card) {
+    const link = Array.from(card.querySelectorAll('a[href*="/status/"]')).find(node =>
+      /(^|\.)(x|twitter)\.com$/i.test(node.hostname) &&
+      !node.closest(postContent + ', [data-testid^="card."]'));
+    const id = link?.pathname?.match(/\/status\/(\d+)/)?.[1];
+    let identity = id && "status:" + id;
+    if (!identity) {
+      const body = card.querySelector('[data-testid="tweetText"], p, [lang]:not(html)');
+      const media = card.querySelector('video[poster], [data-testid="tweetPhoto"] img, [data-testid="card.wrapper"] a[href]');
+      const asset = media?.poster || media?.currentSrc || media?.src || media?.href || "";
+      const profile = card.querySelector(author + ', a[href^="/"]');
+      const name = profile?.textContent.match(/@\w+/u)?.[0] || profile?.textContent || "";
+      const parts = [];
+      const text = document.createTreeWalker(body || card, NodeFilter.SHOW_TEXT);
+      for (let node = text.nextNode(); node; node = text.nextNode()) {
+        if (!node.parentElement.closest(author + ', header, time, button, [role="group"], [data-testid="quoteTweet"]')) {
+          parts.push(node.data);
+        }
+      }
+      const copy = cleanLabel(parts.join(" ")).replace(/\s+/gu, " ");
+      if (!asset && (!copy || copy === name.trim() || /^@\w+$/u.test(copy))) return null;
+      identity = [name, copy, asset.split("?")[0]].join("\n");
+    }
+    // FNV-1a is used for equality only. No post text or URLs go into storage.
+    let hash = 14695981039346656037n;
+    for (let i = 0; i < identity.length; i++) {
+      hash = BigInt.asUintN(64, (hash ^ BigInt(identity.charCodeAt(i))) * 1099511628211n);
+    }
+    return hash.toString(16).padStart(16, "0");
+  }
+
+  function analyze(box, card) {
+    const group = card.matches(extra) ? "extras" : "posts";
+    const cues = [];
+    const excluded = userContent + ', p, [role="menu"], [lang]:not(html)';
+    for (const node of [box, ...box.querySelectorAll(markers)]) {
+      for (const flag of ClearfeedRules.flags) {
+        if (!node.hasAttribute(flag)) continue;
+        const cue = ClearfeedRules.flag(node, flag);
+        if (cue && !node.closest(excluded)) cues.push(cue);
+      }
+      for (const type of ["data-testid", "data-slot"]) {
+        const cue = ClearfeedRules.marker(type, node.getAttribute(type));
+        if (!cue || node.closest(excluded)) continue;
+        // A new campaign label becomes reusable when it directly identifies
+        // a known ad. A generic container anywhere in the post isn't evidence.
+        if (badge.test(cleanLabel(node.textContent))) cue.corroborated = true;
+        cues.push(cue);
+      }
+    }
+    const builtIn = hasAdLabel(card, cues) || hasAdMarkup(box, card) ||
+      (group === "posts" && hasAdSource(box));
+    return { group, builtIn, cues: cues.map(cue => ({ ...cue, group })) };
+  }
+
+  function discover(cue) {
+    const key = ClearfeedRules.key(cue);
+    if (pending.has(key) || settings.rules.length >= 200) return;
+    pending.add(key);
+    chrome.runtime.sendMessage({ action: "save", rule: cue, auto: true })
+      .catch(() => {}).finally(() => pending.delete(key));
+  }
+
+  function shouldHide(box, card) {
+    if (!settings[card.matches(extra) ? "extras" : "posts"]) return false;
+    const { group, builtIn, cues } = analyze(box, card);
+    if (cues.some(cue => saved.has(ClearfeedRules.key(cue)))) return true;
+    if (hasSingles && saved.has(ClearfeedRules.key({ group, type: "single", value: fingerprint(card) }))) return true;
+    if (settings.learn && settings[group] && !cues.some(cue => ignored.has(ClearfeedRules.key(cue)))) {
+      const cue = cues.find(cue => cue.automatic || (builtIn && cue.corroborated));
+      if (cue) discover(cue);
+    }
+    return builtIn;
   }
 
   // Work on a whole timeline row when possible so a hidden ad leaves no gap.
@@ -154,16 +247,20 @@
     return scope.parentElement?.matches("li") ? scope.parentElement : scope;
   }
 
-  function inspect(scope) {
-    const cards = scope.matches(item) ? [scope] :
+  function cardsIn(scope) {
+    return scope.matches(item) ? [scope] :
       Array.from(scope.querySelectorAll(item)).filter(card => !card.parentElement.closest(item));
+  }
+
+  function inspect(scope) {
+    const cards = cardsIn(scope);
     const matches = new Map();
     // Some feed layouts render the preview directly inside a list row.
-    if (!cards.length && (hasAdLabel(scope) || hasAdSource(scope))) matches.set(scope, "post");
+    if (!cards.length && shouldHide(scope, scope)) matches.set(scope, "post");
     for (const card of cards) {
       // A thread or a recommendation module can hold several independent items.
       const target = cards.length === 1 ? scope : card;
-      if (isAd(target, card)) matches.set(target, card.matches(extra) ? "extra" : "post");
+      if (shouldHide(target, card)) matches.set(target, card.matches(extra) ? "extra" : "post");
     }
     if (!matches.has(scope)) scope.removeAttribute(mark);
     for (const old of scope.querySelectorAll("[" + mark + "]")) {
@@ -173,6 +270,85 @@
       if (target.getAttribute(mark) !== kind) target.setAttribute(mark, kind);
     }
   }
+
+  let notice;
+  function notify(message, undoId) {
+    notice?.remove();
+    const host = document.createElement("div");
+    notice = host;
+    host.style.cssText = "all:initial;position:fixed;z-index:2147483647;bottom:24px;left:50%;transform:translateX(-50%);width:max-content;max-width:90vw";
+    const root = host.attachShadow({ mode: "closed" });
+    const bar = document.createElement("div");
+    bar.style.cssText = "display:flex;align-items:center;gap:18px;border-radius:14px;padding:14px 18px;background:#103d39;color:#fff;box-shadow:0 4px 24px #0003;font:14px/1.45 system-ui,sans-serif";
+    bar.setAttribute("role", "status");
+    bar.textContent = message;
+    if (undoId) {
+      const undo = document.createElement("button");
+      undo.textContent = "Undo";
+      undo.style.cssText = "border:0;background:none;cursor:pointer;font:600 14px system-ui;color:#9aefcf;padding:4px";
+      undo.addEventListener("click", async event => {
+        if (!event.isTrusted) return;
+        undo.disabled = true;
+        try {
+          const result = await chrome.runtime.sendMessage({ action: "forget", id: undoId });
+          notify(result.ok ? "Filter removed." : result.error);
+        } catch {
+          notify("Open Clearfeed to remove this filter.");
+        }
+      });
+      bar.append(undo);
+    }
+    root.append(bar);
+    document.documentElement.append(host);
+    setTimeout(() => host.remove(), undoId ? 10000 : 5000);
+  }
+
+  // The browser's menu callback identifies the tab, not the DOM element.
+  // Remember only the most recent trusted right-click in this document.
+  let selection;
+  window.addEventListener("contextmenu", event => {
+    if (!event.isTrusted) return;
+    selection = null;
+    const element = event.target;
+    if (!(element instanceof Element) || element.closest('[contenteditable="true"], input, textarea')) return;
+    const scope = scopeFor(element);
+    if (!scope) return;
+    const cards = cardsIn(scope);
+    const card = cards.find(node => node.contains(element)) ||
+      (cards.length === 1 ? cards[0] : null) ||
+      (!cards.length && scope.querySelector('video, img, [data-testid="tweetText"], a[href*="/status/"]') ? scope : null);
+    if (card) selection = { card, fingerprint: fingerprint(card), when: Date.now() };
+  }, true);
+
+  async function blockSelected() {
+    const selected = selection;
+    selection = null;
+    if (!selected) return notify("Right-click inside a post, trend or suggested account.");
+    const { card } = selected;
+    const scope = scopeFor(card);
+    if (!scope || !card.isConnected || Date.now() - selected.when > 90000 ||
+        selected.fingerprint !== fingerprint(card)) {
+      return notify("That post changed. Right-click it again.");
+    }
+    const { group, cues } = analyze(cardsIn(scope).length > 1 ? card : scope, card);
+    if (!settings[group]) return notify("Turn on " + (group === "posts" ? "Promoted posts" : "Other ads") + " in Clearfeed first.");
+    const rule = cues.find(cue => cue.automatic) || cues.find(cue => cue.type === "label") || cues[0] ||
+      { group, type: "single", value: selected.fingerprint };
+    if (!rule.value) return notify("No stable post or ad marker found. Try again after it loads.");
+    const result = await chrome.runtime.sendMessage({ action: "save", rule });
+    if (!result.ok) return notify(result.error);
+    notify(rule.type === "single" ? "Only this item hidden. No shared ad marker found." :
+      "Filter saved. Similar ads will be hidden.", result.id);
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message?.action !== "block" || sender.id !== chrome.runtime.id) return;
+    blockSelected().then(() => reply(true), () => {
+      notify("Couldn’t save the filter. Refresh this tab and try again.");
+      reply(false);
+    });
+    return true;
+  });
 
   // MutationObserver batches insertions. Revisit only changed rows, including
   // when a virtualized cell is reused for an ordinary post or a badge is removed.
@@ -194,7 +370,11 @@
     for (const scope of dirty) if (scope.isConnected) inspect(scope);
   });
 
-  function apply(settings) {
+  function apply(next) {
+    settings = next;
+    saved = new Set(settings.rules.map(ClearfeedRules.key));
+    ignored = new Set(settings.ignored);
+    hasSingles = settings.rules.some(rule => rule.type === "single");
     const html = document.documentElement;
     html.toggleAttribute("data-clearfeed-show-posts", !settings.posts);
     html.toggleAttribute("data-clearfeed-show-extras", !settings.extras);
@@ -202,14 +382,14 @@
     if (!settings.posts && !settings.extras) return;
     observer.observe(document, {
       subtree: true, childList: true, characterData: true,
-      attributeFilter: ["data-testid", "href", "aria-label", "title", "aria-haspopup"]
+      attributeFilter: ["data-testid", "data-slot", ...ClearfeedRules.flags, "href", "aria-label", "title", "aria-haspopup", "poster", "lang"]
     });
     const dirty = new Set();
     collect(html, dirty);
     dirty.forEach(inspect);
   }
 
-  const load = () => chrome.storage.local.get({ posts: true, extras: true }).then(apply);
+  const load = () => chrome.storage.local.get(ClearfeedRules.defaults).then(apply);
   chrome.storage.local.onChanged.addListener(load);
   load();
 })();
