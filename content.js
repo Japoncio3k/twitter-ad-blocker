@@ -11,12 +11,13 @@
 
   // Ad links and badges are part of the interface. Never classify a post by
   // words in its body, the author's name, a quoted post or a video player.
-  const userContent = [
+  const author = '[data-testid="User-Name"], [data-testid="UserName"]';
+  const postContent = [
     '[data-testid="tweetText"]', '[data-testid="quoteTweet"]',
-    '[data-testid="User-Name"]', '[data-testid="UserName"]',
     '[data-testid="videoPlayer"]', '[data-testid="videoComponent"]',
     '[contenteditable="true"]', 'blockquote'
   ].join(", ");
+  const userContent = author + ", " + postContent;
   const content = [
     userContent, '[data-testid="card.layoutLarge.detail"]', '[role="link"] [lang]', 'p'
   ].join(", ");
@@ -68,18 +69,60 @@
     return false;
   }
 
-  function hasAdLabel(card) {
-    if (badge.test(card.getAttribute("aria-label"))) return true;
-    const hasBody = card.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"]');
-    const labels = card.querySelectorAll('span, [dir="auto"], [aria-label], [data-testid="socialContext"]');
-    for (const node of labels) {
-      const label = node.getAttribute("aria-label") || (node.childElementCount ? "" : node.textContent.trim());
-      if (!badge.test(label) && !byAdvertiser.test(label)) continue;
-      if (node.closest(content) || node.closest('a, [lang]:not(html), [data-testid="card.wrapper"]')) continue;
-      if (hasBody || card.matches(extra) || card.matches('[data-testid="tweet"]') ||
-          node.hasAttribute("aria-label") || node.closest('header, [data-testid="socialContext"]')) {
-        return true;
+  const postMenu = '[data-testid="caret"], [aria-haspopup="menu"], [aria-label="Mais"], [aria-label="More"]';
+  const outsideHeader = postContent + ', a, p, [lang]:not(html), [data-testid^="card."], [role="menu"]';
+
+  function inPostHeader(node, card) {
+    // The badge can share a row with the display name. Only accept text
+    // after the account handle there, never the display name itself.
+    const names = node.closest(author);
+    if (names) {
+      for (const handle of names.querySelectorAll('a, span, [dir="ltr"]')) {
+        if (/^@\w+$/u.test(handle.textContent.trim()) &&
+            (handle.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)) return true;
       }
+      return false;
+    }
+    if (node.closest('header, [data-testid="socialContext"]')) return true;
+
+    // Newer video posts can have no tweet test IDs. Look for a standalone
+    // badge before the overflow menu or alongside the handle in a compact row.
+    const menu = card.querySelector(postMenu);
+    if (menu) return menu.contains(node) || Boolean(node.compareDocumentPosition(menu) & Node.DOCUMENT_POSITION_FOLLOWING);
+    for (let row = node; row && row !== card; row = row.parentElement) {
+      if (row.querySelector('p, video, [lang], [data-testid="tweetText"]')) break;
+      if (/@\w+/u.test(row.textContent)) return true;
+    }
+    return false;
+  }
+
+  function hasAdLabel(card) {
+    const hasBody = card.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"]');
+    function matches(node, value, accessible = false) {
+      if (!value) return false;
+      const label = cleanLabel(value);
+      if (!badge.test(label) && !byAdvertiser.test(label)) return false;
+      if (node.closest(outsideHeader)) return false;
+      if (node.closest(author)) return inPostHeader(node, card);
+      return accessible || hasBody || card.matches(extra) || card.matches('[data-testid="tweet"]') ||
+        inPostHeader(node, card);
+    }
+
+    if (badge.test(cleanLabel(card.getAttribute("aria-label") || ""))) return true;
+    for (const node of card.querySelectorAll("[aria-label], [title]")) {
+      if (matches(node, node.getAttribute("aria-label"), true) ||
+          matches(node, node.getAttribute("title"), true)) return true;
+    }
+
+    // Inspect text independently of aria-label. The visible word can be in
+    // a plain div, between controls, or split across several inline elements.
+    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+    for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+      const node = text.parentElement;
+      if (matches(node, text.data)) return true;
+      const group = node.parentElement;
+      if (node === group?.firstElementChild && node.nextElementSibling && node.matches("span") &&
+          !group.querySelector(outsideHeader + ", " + author) && matches(group, group.textContent)) return true;
     }
     return false;
   }
@@ -116,7 +159,7 @@
       Array.from(scope.querySelectorAll(item)).filter(card => !card.parentElement.closest(item));
     const matches = new Map();
     // Some feed layouts render the preview directly inside a list row.
-    if (!cards.length && hasAdSource(scope)) matches.set(scope, "post");
+    if (!cards.length && (hasAdLabel(scope) || hasAdSource(scope))) matches.set(scope, "post");
     for (const card of cards) {
       // A thread or a recommendation module can hold several independent items.
       const target = cards.length === 1 ? scope : card;
@@ -159,7 +202,7 @@
     if (!settings.posts && !settings.extras) return;
     observer.observe(document, {
       subtree: true, childList: true, characterData: true,
-      attributeFilter: ["data-testid", "href", "aria-label"]
+      attributeFilter: ["data-testid", "href", "aria-label", "title", "aria-haspopup"]
     });
     const dirty = new Set();
     collect(html, dirty);
