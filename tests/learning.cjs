@@ -29,6 +29,51 @@ const pageHTML = `
 </main>
 `;
 
+async function checkTimelineSpacing(page, popup) {
+  await page.evaluate(() => {
+    // Model a virtual list that keeps its last known height for unmounted
+    // rows. Some layouts measure the row, others measure its inner wrapper.
+    for (const indexed of [true, false]) {
+      const list = document.createElement(indexed ? "ul" : "div");
+      list.className = "timeline";
+      list.style.cssText = "position:relative;height:600px;list-style:none";
+      const tag = indexed ? "li" : "div";
+      list.innerHTML = ["Before", "Offer", "After"].map((text, i) =>
+        `<${tag} ${indexed ? `data-index="${i}"` : 'data-testid="cellInnerDiv"'}
+          style="position:absolute;top:0;width:100%;transform:translateY(${[0, 100, 480][i]}px)">
+          <div style="min-height:${i === 1 ? 380 : 100}px"><article><header>${text}</header></article></div>
+        </${tag}>`).join("");
+      document.querySelector("main").append(list);
+      const [, ad, after] = list.children;
+      new ResizeObserver(([entry]) => {
+        const height = entry.borderBoxSize[0].blockSize;
+        if (height > 0) after.style.transform = `translateY(${100 + height}px)`;
+      }).observe(indexed ? ad.firstElementChild : ad);
+    }
+  });
+  const spacing = hidden => page.waitForFunction(hidden => {
+    const lists = [...document.querySelectorAll(".timeline")];
+    return lists.length === 2 && lists.every(list => {
+      const [before, ad, after] = list.children;
+      const gap = after.getBoundingClientRect().top - before.getBoundingClientRect().bottom;
+      const visible = !!ad.querySelector("article").getClientRects().length;
+      return hidden ? !visible && gap >= 0 && gap <= 1 : visible && gap === 380;
+    });
+  }, hidden);
+  const label = text => page.locator(".timeline > :nth-child(2) header").evaluateAll(
+    (headers, text) => headers.forEach(header => header.textContent = text), text);
+  await spacing(false);
+  await label("Anúncio");
+  await spacing(true);
+  await popup.locator("#posts").uncheck();
+  await spacing(false);
+  await popup.locator("#posts").check();
+  await spacing(true);
+  await label("Ordinary post");
+  await spacing(false);
+  console.log("PASS virtual timeline spacing, filter toggle and row reuse");
+}
+
 async function run() {
   const context = await chromium.launchPersistentContext("", {
     executablePath: chromium.executablePath(),
@@ -151,6 +196,7 @@ async function run() {
     await popup.locator("#extras").uncheck();
     await check(page, ["footer"], ["trend", "weak2"]);
     console.log("PASS manual learning while paused and independent ad categories");
+    await checkTimelineSpacing(page, popup);
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

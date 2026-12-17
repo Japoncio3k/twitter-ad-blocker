@@ -9,7 +9,7 @@ Install in Chrome or Microsoft Edge
 4. Refresh any open X or Twitter tabs. Keep the folder in place while installed.
 
 Already installed? Reload Clearfeed on the extensions page, then refresh
-your X tabs. Version 1.1.0 adds a browser context menu for missed ads.
+your X tabs. Version 1.1.1 reduces gaps left by hidden ads in the timeline.
 
 Both filters start enabled. Click Clearfeed in the browser's Extensions menu
 to change them. The switches update all open X and Twitter tabs.

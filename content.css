@@ -1,7 +1,31 @@
-/* Keep X's nodes intact so it can recycle rows and update its layout. */
 html:not([data-clearfeed-show-posts]) [data-clearfeed-ad="post"],
+html:not([data-clearfeed-show-extras]) [data-clearfeed-ad="extra"] {
+  &:not(li[data-index], [data-testid="cellInnerDiv"]) {
+    display: none !important;
+  }
+
+  /* X can keep the previous height when a virtual row measures zero.
+     Leave both the row and its measuring wrapper at one pixel. */
+  &:is(li[data-index], [data-testid="cellInnerDiv"]) {
+    &, & > div {
+      height: 1px !important;
+      min-height: 1px !important;
+      max-height: 1px !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: 0 !important;
+      overflow: hidden !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
+
+    & > :not(div), & > div > * {
+      display: none !important;
+    }
+  }
+}
+
 html:not([data-clearfeed-show-extras]) :is(
-  [data-clearfeed-ad="extra"],
   [data-testid$="SspAd"],
   [id^="div-gpt-ad-"],
   iframe[id^="google_ads_iframe_"],
